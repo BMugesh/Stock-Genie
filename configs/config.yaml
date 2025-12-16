@@ -1,0 +1,69 @@
+project:
+  name: "StockGenie"
+
+data:
+  source: "csv"        # csv | synthetic | yahoo
+  symbol: "AAPL"       # Stock ticker for Yahoo Finance
+  csv_path: "data/AAPL_enriched.csv"
+  auto_fetch: true     # Auto-fetch from Yahoo Finance if CSV missing
+  fetch_period: "10y"  # Period to fetch: 1y, 2y, 5y, 10y, max
+  start_date: "2015-01-01"
+  end_date: "2024-12-31"
+  features:
+    window_size: 30
+    forecast_horizon: 1
+    use_technical_indicators: true
+    use_sentiment: false
+
+model:
+  temporal_type: "lstm"   # lstm | gru
+  dnn:
+    hidden_dims: [128, 64]
+    dropout: 0.1
+  temporal:
+    hidden_dim: 64
+    num_layers: 1
+    bidirectional: false
+    dropout: 0.1
+  sentiment:
+    enabled: false
+    vocab_size: 30522
+    max_seq_len: 64
+    embedding_dim: 64
+    num_heads: 4
+    num_layers: 2
+  fusion:
+    hidden_dim: 64
+  advanced:
+    enable_regime: false
+    enable_volatility: false
+    enable_momentum: false
+    enable_reversal: false
+    use_probabilistic_head: false
+    use_ensemble: false
+    ensemble_size: 3
+    monte_carlo_samples: 100
+
+training:
+  batch_size: 32
+  num_epochs: 100
+  learning_rate: 0.0005
+  weight_decay: 0.00005
+  val_split: 0.15
+  test_split: 0.1
+  seed: 42
+  device: "cuda_if_available"   # cuda | cpu | cuda_if_available
+  gradient_clip: 1.0
+  num_workers: 0
+  checkpoint_path: "models/checkpoints/best_model.pt"
+  early_stopping_patience: 15
+
+evaluation:
+  metrics: ["rmse", "mae", "directional_accuracy"]
+
+api:
+  host: "0.0.0.0"
+  port: 8000
+
+frontend:
+  api_url: "http://localhost:8000"

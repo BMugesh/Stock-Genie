@@ -1,0 +1,5 @@
+data_dir: "data"
+models_dir: "models"
+logs_dir: "logs"
+configs_dir: "configs"
+artifacts_dir: "artifacts"
