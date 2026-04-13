@@ -1,2 +1,36 @@
-/.qodo
-/.vscode
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.env
+.venv
+venv/
+
+# Heavy Model Checkpoints / Weights
+*.pt
+*.pth
+models/checkpoints/
+
+# Logs and Debug outputs
+logs/
+*.log
+.training_status.json
+err*.txt
+
+# Temporary/Scratch scripts
+fix2.py
+fix_app.py
+fix_app_safe.py
+fix_ui.py
+test_fix.py
+test_hourly.py
+test_hourly_fix.py
+verify_fix.py
+demo_dimension_fix.py
+
+# IDE / Editor
+.vscode/
+.qodo/
+.idea/

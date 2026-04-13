@@ -2,11 +2,11 @@ project:
   name: "StockGenie"
 
 data:
-  source: "csv"        # csv | synthetic | yahoo
-  symbol: "AAPL"       # Stock ticker for Yahoo Finance
-  csv_path: "data/AAPL_enriched.csv"
-  auto_fetch: true     # Auto-fetch from Yahoo Finance if CSV missing
-  fetch_period: "10y"  # Period to fetch: 1y, 2y, 5y, 10y, max
+  source: "csv" # csv | synthetic | yahoo
+  symbol: "AAPL" # Stock ticker for Yahoo Finance
+  csv_path: "data/AAPL.csv"
+  auto_fetch: true # Auto-fetch from Yahoo Finance if CSV missing
+  fetch_period: "10y" # Period to fetch: 1y, 2y, 5y, 10y, max
   start_date: "2015-01-01"
   end_date: "2024-12-31"
   features:
@@ -16,7 +16,7 @@ data:
     use_sentiment: false
 
 model:
-  temporal_type: "lstm"   # lstm | gru
+  temporal_type: "lstm" # lstm | gru
   dnn:
     hidden_dims: [128, 64]
     dropout: 0.1
@@ -52,7 +52,7 @@ training:
   val_split: 0.15
   test_split: 0.1
   seed: 42
-  device: "cuda_if_available"   # cuda | cpu | cuda_if_available
+  device: "cuda_if_available" # cuda | cpu | cuda_if_available
   gradient_clip: 1.0
   num_workers: 0
   checkpoint_path: "models/checkpoints/best_model.pt"

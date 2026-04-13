@@ -1,12 +1,19 @@
 """Model factory utilities for StockGenie.
 
-Provides helpers to construct the `HybridStockModel` from the configuration
-dictionary and the inferred numeric input dimension.
+Provides helpers to construct any StockGenie model from configuration:
+- HybridStockModel (legacy DNN + LSTM/GRU)
+- AdvancedHybridModel (with regime/volatility/probabilistic heads)
+- StockTransformer (new Encoder-only Transformer — recommended)
+
+The factory respects backward compatibility: existing checkpoints without
+a 'model_type' field are assumed to be Hybrid models.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+import torch
 
 from .hybrid_model import FusionConfig, HybridStockModel
 from .advanced_hybrid import AdvancedHybridConfig, AdvancedHybridModel
@@ -14,9 +21,10 @@ from .sentiment_transformer import SentimentConfig
 
 
 def build_hybrid_model(model_cfg: Dict[str, Any], numeric_input_dim: int):
-    """Build a model from config and input dimension.
-    
-    Returns either AdvancedHybridModel or legacy HybridStockModel based on config.
+    """Build a legacy Hybrid model from configuration dict.
+
+    Returns either AdvancedHybridModel or HybridStockModel based on config flags.
+    Does NOT build a Transformer — use build_stock_transformer for that.
     """
 
     dnn_cfg = model_cfg.get("dnn", {})
@@ -25,7 +33,6 @@ def build_hybrid_model(model_cfg: Dict[str, Any], numeric_input_dim: int):
     fusion_cfg_dict = model_cfg.get("fusion", {})
     advanced_cfg = model_cfg.get("advanced", {})
 
-    # Check if advanced features are enabled
     use_advanced = (
         advanced_cfg.get("enable_regime", False)
         or advanced_cfg.get("enable_volatility", False)
@@ -35,7 +42,6 @@ def build_hybrid_model(model_cfg: Dict[str, Any], numeric_input_dim: int):
     )
 
     if use_advanced:
-        # Build advanced model
         cfg = AdvancedHybridConfig(
             numeric_input_dim=int(numeric_input_dim),
             dnn_hidden_dims=dnn_cfg.get("hidden_dims", [128, 64]),
@@ -53,9 +59,7 @@ def build_hybrid_model(model_cfg: Dict[str, Any], numeric_input_dim: int):
         )
         return AdvancedHybridModel(cfg)
 
-    # Legacy model path
     use_sentiment = bool(sentiment_cfg_dict.get("enabled", False))
-
     sentiment_cfg = None
     if use_sentiment:
         sentiment_cfg = SentimentConfig(
@@ -83,3 +87,47 @@ def build_hybrid_model(model_cfg: Dict[str, Any], numeric_input_dim: int):
     )
 
     return HybridStockModel(fusion_cfg)
+
+
+def load_model_from_checkpoint(
+    checkpoint_path: str,
+    device: Optional[torch.device] = None,
+):
+    """Load any StockGenie model (Transformer or Hybrid) from a checkpoint.
+
+    Inspects the saved checkpoint's 'model_type' field:
+    - 'transformer' → StockTransformer (new pipeline)
+    - anything else → legacy HybridStockModel (backward compatible)
+
+    Parameters
+    ----------
+    checkpoint_path : path to .pt checkpoint file
+    device : torch.device (auto-detected if None)
+
+    Returns
+    -------
+    model — nn.Module in eval() mode on the correct device
+    """
+    from utils.seed import get_device
+
+    if device is None:
+        device = get_device("cuda_if_available")
+
+    ckpt = torch.load(str(checkpoint_path), map_location=device)
+    model_type = ckpt.get("model_type", "hybrid")
+
+    if model_type == "transformer":
+        from models.transformer import build_stock_transformer
+        tcfg = ckpt["transformer_config"]
+        model = build_stock_transformer(**tcfg)
+    else:
+        from utils.config import load_config
+        _cfg = load_config()
+        model_cfg = ckpt.get("config", {}).get("model", _cfg.model)
+        numeric_input_dim = int(ckpt.get("numeric_input_dim", 32))
+        model = build_hybrid_model(model_cfg, numeric_input_dim=numeric_input_dim)
+
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device)
+    model.eval()
+    return model

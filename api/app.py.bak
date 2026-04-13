@@ -1,0 +1,1296 @@
+"""FastAPI app for serving StockGenie predictions with multi-stock support and dynamic training.
+
+The main endpoints support:
+- `/predict_latest` - Predict for a specific stock symbol
+- `/historical` - Get historical data for a specific stock
+- `/supported_symbols` - List available stocks
+- `/train_model` - Train model for a specific stock
+- `/daily_predictions` - Get daily closing rate predictions
+- Next-day price, Trend (UP/DOWN), and Confidence score
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, List, Dict, Optional
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import torch
+import os
+import logging
+from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Request
+from fastapi.middleware.cors import CORSMiddleware
+from sse_starlette.sse import EventSourceResponse
+from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from pydantic import BaseModel
+
+from utils.config import ROOT_DIR, load_config
+from utils.seed import get_device, set_global_seed
+from data.data_loader import load_price_dataframe, train_val_test_split, create_dataloaders, DataSplits
+from data.indicators import add_technical_indicators
+from data.sequence_builder import build_sequences
+from models.factory import build_hybrid_model
+from utils.data_fetcher import fetch_and_save_stock_data
+from metrics import aggregate_price_metrics
+from models.transformer_trainer import TransformerTrainer, TransformerTrainConfig, load_transformer_for_inference
+from data.transformer_dataset import FeatureScaler
+from models.rl_agent import PPOTrader, get_trained_agent
+from models.trading_env import StockTradingEnv
+from utils.signals import generate_trading_signal
+from torch import nn
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+
+app = FastAPI(title="StockGenie API", version="0.3.0")
+
+# ─── Rate Limiting & Logging ──────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(module)s:%(funcName)s:%(lineno)d - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("stockgenie")
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# ─── Security ─────────────────────────────────────────────────────────────────
+if os.environ.get("ENV") == "production":
+    app.add_middleware(HTTPSRedirectMiddleware)
+
+# ─── CORS ─────────────────────────────────────────────────────────────────────
+# In development the React dev-server runs on :8080.
+# In production set the environment variable STOCKGENIE_ALLOWED_ORIGINS to a
+# comma-separated list of your real frontend URL(s), e.g.:
+#   STOCKGENIE_ALLOWED_ORIGINS=https://stockgenie.yourdomain.com
+#
+# NOTE: allow_credentials=True is incompatible with allow_origins=["*"].
+#       We therefore use explicit origins; the wildcard only kicks in when no
+#       env var is set (pure local development).
+import os as _os
+
+_raw_origins = _os.environ.get("STOCKGENIE_ALLOWED_ORIGINS", "")
+_allowed_origins: list[str] = (
+    [o.strip() for o in _raw_origins.split(",") if o.strip()]
+    if _raw_origins
+    else [
+        "http://localhost:8080",
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:8080",
+    ]
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+)
+
+
+class PredictionResponse(BaseModel):
+    symbol: str
+    next_price: float
+    trend: str
+    confidence: float
+    current_price: float
+    price_change_pct: float
+    signal: Optional[Dict[str, Any]] = None
+
+
+class HourlyPredictionPoint(BaseModel):
+    hour: int
+    predicted_price: float
+    trend: str
+    confidence: float
+
+
+class HourlyPredictionResponse(BaseModel):
+    symbol: str
+    current_price: float
+    predictions: List[HourlyPredictionPoint]
+    date: str
+
+
+class DailyPredictionPoint(BaseModel):
+    date: str
+    predicted_close: float
+    trend: str
+    confidence: float
+
+
+class DailyPredictionResponse(BaseModel):
+    symbol: str
+    predictions: List[DailyPredictionPoint]
+
+
+class PredictionMetrics(BaseModel):
+    rmse: float
+    mae: float
+    directional_accuracy: float
+
+
+class TrainingResponse(BaseModel):
+    symbol: str
+    status: str
+    message: str
+    metrics: Optional[PredictionMetrics] = None
+
+
+class DailyClosingRate(BaseModel):
+    date: str
+    opening: float
+    high: float
+    low: float
+    closing: float
+    volume: int
+
+
+class DailyClosingResponse(BaseModel):
+    symbol: str
+    daily_data: List[DailyClosingRate]
+
+
+class HistoricalDataPoint(BaseModel):
+    date: str
+    close: float
+    high: float
+    low: float
+    volume: int
+
+
+class HistoricalResponse(BaseModel):
+    symbol: str
+    historical: List[HistoricalDataPoint]
+
+
+class SupportedSymbolsResponse(BaseModel):
+    symbols: List[str]
+
+
+_cfg = load_config()
+_train_cfg = _cfg.training
+_model_cfg = _cfg.model
+_data_cfg = _cfg.data
+
+logger.info("Configuration loaded.")
+
+_device = get_device(str(_train_cfg.get("device", "cuda_if_available")))
+_checkpoint_rel = _train_cfg.get("checkpoint_path", "models/checkpoints/best_model.pt")
+_checkpoint_path = Path(ROOT_DIR / _checkpoint_rel)
+
+# Model cache: symbol -> (model, numeric_input_dim)
+_model_cache: Dict[str, tuple[Any, int]] = {}
+_data_cache: Dict[str, np.ndarray] = {}
+
+# Persist training status across brief restarts
+_STATUS_FILE = ROOT_DIR / ".training_status.json"
+
+def _load_status() -> Dict[str, str]:
+    if _STATUS_FILE.exists():
+        try:
+            with open(_STATUS_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def _save_status():
+    try:
+        with open(_STATUS_FILE, "w") as f:
+            json.dump(_training_status, f)
+    except Exception:
+        pass
+
+def update_training_status(symbol: str, msg: str):
+    _training_status[symbol] = msg
+    _save_status()
+
+_training_status: Dict[str, str] = _load_status()
+
+
+def _get_csv_path(symbol: str) -> Path:
+    """Get the CSV path for a given stock symbol.
+    
+    Prefers enriched data if available, otherwise falls back to standard CSV.
+    """
+    symbol = symbol.upper()
+    enriched_path = ROOT_DIR / "data" / f"{symbol}_enriched.csv"
+    if enriched_path.is_file():
+        return enriched_path
+    return ROOT_DIR / "data" / f"{symbol}.csv"
+
+
+def _get_checkpoint_path(symbol: str) -> Path:
+    """Get the checkpoint path for a given stock symbol."""
+    checkpoint_dir = ROOT_DIR / "models" / "checkpoints" / symbol.upper()
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    return checkpoint_dir / "best_model.pt"
+
+
+def _find_available_symbols() -> List[str]:
+    """Find all available stock CSV files in the data directory."""
+    data_dir = ROOT_DIR / "data"
+    if not data_dir.exists():
+        return []
+    
+    symbols = []
+    for csv_file in data_dir.glob("*.csv"):
+        # Skip combined/enriched files
+        if "combined" not in csv_file.name.lower() and "enriched" not in csv_file.name.lower():
+            symbol = csv_file.stem.upper()
+            symbols.append(symbol)
+    
+    return sorted(symbols)
+
+
+def _load_model(symbol: str) -> tuple[Any, int]:
+    """Load model from checkpoint for a specific symbol if not already loaded.
+    
+    Returns:
+        (model, numeric_input_dim) tuple
+    """
+    if symbol in _model_cache:
+        return _model_cache[symbol]
+
+    checkpoint_path = _get_checkpoint_path(symbol)
+    
+    if not checkpoint_path.is_file():
+        raise RuntimeError(f"Checkpoint not found for {symbol} at {checkpoint_path}.")
+
+    ckpt: dict[str, Any] = torch.load(checkpoint_path, map_location=_device)
+    model_cfg = ckpt.get("config", {}).get("model", _model_cfg)
+    numeric_input_dim = int(ckpt.get("numeric_input_dim"))
+
+    model = build_hybrid_model(model_cfg, numeric_input_dim=numeric_input_dim)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(_device)
+    model.eval()
+
+    _model_cache[symbol] = (model, numeric_input_dim)
+    return model, numeric_input_dim
+
+
+def _prepare_latest_window(symbol: str, numeric_input_dim: int) -> tuple[torch.Tensor, float]:
+    """Prepare the most recent input window from the symbol's CSV.
+
+    Returns:
+        (tensor of shape (1, seq_len, num_features), current_close_price)
+    """
+    csv_path = _get_csv_path(symbol)
+
+    if not csv_path.is_file():
+        raise RuntimeError(f"CSV not found for {symbol} at {csv_path}. Please fetch data first.")
+
+    df = load_price_dataframe(str(csv_path))
+
+    features_cfg = _data_cfg.get("features", {})
+    if bool(features_cfg.get("use_technical_indicators", True)):
+        df = add_technical_indicators(df)
+
+    window_size = int(features_cfg.get("window_size", 30))
+    forecast_horizon = int(features_cfg.get("forecast_horizon", 1))
+
+    # Use only numeric columns to match the feature dimensions the model was trained with
+    import numpy as np
+    numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+    if not numeric_cols:
+        raise RuntimeError(f"No numeric feature columns found in dataframe for {symbol}")
+    feature_columns = tuple(numeric_cols)
+
+    X, y_price, y_trend = build_sequences(
+        df,
+        feature_columns=feature_columns,
+        window_size=window_size,
+        forecast_horizon=forecast_horizon,
+    )
+
+    if X.shape[-1] != numeric_input_dim:
+        raise RuntimeError(
+            f"Numeric input dim mismatch: sequences have {X.shape[-1]}, "
+            f"but model expects {numeric_input_dim}."
+        )
+
+    x_last = X[-1:]
+    x_tensor = torch.from_numpy(x_last.astype("float32")).to(_device)
+    current_close = float(df["Close"].iloc[-1])
+    
+    return x_tensor, current_close
+
+
+def _train_model_internal(symbol: str) -> Dict[str, Any]:
+    """Internal function to train model for a specific stock."""
+    symbol = symbol.upper()
+    update_training_status(symbol, "Fetching data...")
+    
+    try:
+        # Fetch data if not available
+        csv_path = _get_csv_path(symbol)
+        if not csv_path.is_file():
+            logger.info(f"Fetching data for {symbol}...")
+            fetch_and_save_stock_data(symbol, csv_path, period="5y")
+        
+        update_training_status(symbol, "Loading data...")
+        df = load_price_dataframe(str(csv_path))
+        
+        update_training_status(symbol, "Adding indicators...")
+        features_cfg = _data_cfg.get("features", {})
+        if bool(features_cfg.get("use_technical_indicators", True)):
+            df = add_technical_indicators(df)
+        
+        window_size = int(features_cfg.get("window_size", 30))
+        forecast_horizon = int(features_cfg.get("forecast_horizon", 1))
+        
+        numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        if not numeric_cols:
+            raise ValueError("No numeric feature columns found in dataframe.")
+        feature_columns = tuple(numeric_cols)
+        
+        X, y_price, y_trend = build_sequences(
+            df,
+            feature_columns=feature_columns,
+            window_size=window_size,
+            forecast_horizon=forecast_horizon,
+        )
+        
+        update_training_status(symbol, "Splitting data...")
+        train_cfg = _train_cfg
+        splits = train_val_test_split(
+            X,
+            y_price,
+            y_trend,
+            val_ratio=float(train_cfg.get("val_split", 0.15)),
+            test_ratio=float(train_cfg.get("test_split", 0.1)),
+        )
+        
+        loaders = create_dataloaders(
+            splits,
+            batch_size=int(train_cfg.get("batch_size", 32)),
+            num_workers=int(train_cfg.get("num_workers", 0)),
+        )
+        
+        train_loader, val_loader, test_loader = loaders
+        numeric_input_dim = splits.X_train.shape[-1]
+        
+        update_training_status(symbol, "Building model...")
+        model = build_hybrid_model(_model_cfg, numeric_input_dim=numeric_input_dim).to(_device)
+        
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=float(train_cfg.get("learning_rate", 0.0005)),
+            weight_decay=float(train_cfg.get("weight_decay", 0.00005)),
+        )
+        
+        criterion_price = nn.MSELoss()
+        criterion_trend = nn.BCEWithLogitsLoss()
+        
+        price_loss_weight = 0.01
+        trend_loss_weight = 1.0
+        
+        num_epochs = int(train_cfg.get("num_epochs", 50))
+        grad_clip = float(train_cfg.get("gradient_clip", 1.0))
+        early_stopping_patience = int(train_cfg.get("early_stopping_patience", 15))
+        
+        best_val_rmse = float("inf")
+        patience_counter = 0
+        
+        checkpoint_path = _get_checkpoint_path(symbol)
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        best_metrics = None
+        
+        for epoch in range(1, num_epochs + 1):
+            update_training_status(symbol, f"Training epoch {epoch}/{num_epochs}...")
+            
+            model.train()
+            train_loss = 0.0
+            
+            for batch in train_loader:
+                x, y_price_batch, y_trend_batch = batch
+                x = x.to(_device)
+                y_price_batch = y_price_batch.to(_device)
+                y_trend_batch = y_trend_batch.to(_device)
+                
+                optimizer.zero_grad()
+                
+                outputs = model(x_numeric=x)
+                price_pred = outputs["price"]
+                
+                if "trend_logit" in outputs:
+                    trend_logit = outputs["trend_logit"]
+                    loss_price = criterion_price(price_pred, y_price_batch)
+                    loss_trend = criterion_trend(trend_logit, y_trend_batch)
+                    loss = price_loss_weight * loss_price + trend_loss_weight * loss_trend
+                else:
+                    p_upside = outputs["p_upside"]
+                    loss_price = criterion_price(price_pred, y_price_batch)
+                    loss_trend = criterion_trend(p_upside, y_trend_batch)
+                    loss = price_loss_weight * loss_price + trend_loss_weight * loss_trend
+                
+                loss.backward()
+                if grad_clip > 0:
+                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
+                
+                train_loss += loss.item() * x.size(0)
+            
+            train_loss /= len(train_loader.dataset)
+            
+            update_training_status(symbol, f"Validating epoch {epoch}/{num_epochs}...")
+            
+            # Validation
+            model.eval()
+            val_loss = 0.0
+            all_y_true = []
+            all_y_pred = []
+            
+            with torch.no_grad():
+                for batch in val_loader:
+                    x, y_price_batch, y_trend_batch = batch
+                    x = x.to(_device)
+                    y_price_batch = y_price_batch.to(_device)
+                    y_trend_batch = y_trend_batch.to(_device)
+                    
+                    outputs = model(x_numeric=x)
+                    price_pred = outputs["price"]
+                    
+                    if "trend_logit" in outputs:
+                        trend_logit = outputs["trend_logit"]
+                        loss_price = criterion_price(price_pred, y_price_batch)
+                        loss_trend = criterion_trend(trend_logit, y_trend_batch)
+                        loss = price_loss_weight * loss_price + trend_loss_weight * loss_trend
+                    else:
+                        p_upside = outputs["p_upside"]
+                        loss_price = criterion_price(price_pred, y_price_batch)
+                        loss_trend = criterion_trend(p_upside, y_trend_batch)
+                        loss = price_loss_weight * loss_price + trend_loss_weight * loss_trend
+                    
+                    val_loss += loss.item() * x.size(0)
+                    all_y_true.append(y_price_batch)
+                    all_y_pred.append(price_pred)
+            
+            val_loss /= len(val_loader.dataset)
+            
+            y_true_cat = torch.cat(all_y_true, dim=0)
+            y_pred_cat = torch.cat(all_y_pred, dim=0)
+            metrics = aggregate_price_metrics(y_true_cat, y_pred_cat)
+            val_rmse = metrics["rmse"]
+            
+            print(f"Epoch {epoch}: train_loss={train_loss:.4f}, val_loss={val_loss:.4f}, val_rmse={val_rmse:.4f}")
+            
+            if val_rmse < best_val_rmse:
+                best_val_rmse = val_rmse
+                patience_counter = 0
+                best_metrics = metrics
+                
+                # Clear model cache for this symbol since we have a new model
+                if symbol in _model_cache:
+                    del _model_cache[symbol]
+                
+                torch.save(
+                    {
+                        "model_state_dict": model.state_dict(),
+                        "config": _cfg.raw,
+                        "numeric_input_dim": int(numeric_input_dim),
+                    },
+                    checkpoint_path,
+                )
+                print(f"Saved new best model to {checkpoint_path}")
+            else:
+                patience_counter += 1
+                if patience_counter >= early_stopping_patience:
+                    print(f"Early stopping triggered after {epoch} epochs.")
+                    break
+        
+        update_training_status(symbol, "Complete")
+        return {
+            "status": "success",
+            "message": f"Successfully trained model for {symbol}",
+            "metrics": best_metrics or metrics,
+        }
+    
+    except Exception as e:
+        update_training_status(symbol, f"Error: {str(e)}")
+        return {
+            "status": "error",
+            "message": str(e),
+            "metrics": None,
+        }
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    """Attempt to load the model at startup so failures surface early."""
+    try:
+        available = _find_available_symbols()
+        if available:
+            print(f"[StockGenie] Available symbols: {', '.join(available)}")
+            # Pre-load model for default symbol if available
+            default_symbol = _data_cfg.get("symbol", "AAPL")
+            if default_symbol in available:
+                try:
+                    _load_model(default_symbol)
+                    print(f"[StockGenie] Model pre-loaded for {default_symbol}")
+                except:
+                    print(f"[StockGenie] No pre-trained model for {default_symbol}")
+    except Exception as exc:
+        logger.warning(f"Warning during startup: {exc}")
+
+
+class RLDecisionResponse(BaseModel):
+    symbol: str
+    action: str
+    price: float
+    predicted_change: float
+    confidence: float
+    portfolio_value: float
+    timestamp: str
+
+class RLDecisionRequest(BaseModel):
+    symbol: str
+    balance: float = 10000.0
+    shares_held: float = 0.0
+    cost_basis: float = 0.0
+
+@app.get("/health")
+@limiter.limit("60/minute")
+async def health(request: Request) -> dict[str, Any]:
+    """Health check endpoint."""
+    try:
+        available = _find_available_symbols()
+        return {
+            "status": "ok",
+            "available_symbols": available,
+            "device": str(_device),
+        }
+    except Exception as exc:
+        return {"status": "error", "detail": str(exc)}
+
+
+@app.get("/supported_symbols", response_model=SupportedSymbolsResponse)
+@limiter.limit("120/minute")
+async def supported_symbols(request: Request) -> SupportedSymbolsResponse:
+    """Get list of supported stock symbols with data available."""
+    symbols = _find_available_symbols()
+    return SupportedSymbolsResponse(symbols=symbols)
+
+
+@app.get("/training_status")
+@limiter.limit("120/minute")
+async def get_training_status(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol")
+) -> dict[str, str]:
+    """Get training status for a stock."""
+    symbol = symbol.upper()
+    status = _training_status.get(symbol, "Not started")
+    return {
+        "symbol": symbol,
+        "status": status,
+        "message": f"Training status for {symbol}: {status}"
+    }
+
+
+import asyncio
+@app.get("/training_stream")
+async def training_stream(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol")
+):
+    """Server-Sent Events endpoint for real-time training status."""
+    symbol = symbol.upper()
+
+    async def event_generator():
+        last_status = None
+        
+        while True:
+            # Check for client disconnect
+            if await request.is_disconnected():
+                break
+                
+            current_status = _training_status.get(symbol, "Not started")
+            
+            # Send only if status actually changed
+            if current_status != last_status:
+                yield {
+                    "event": "message",
+                    "data": json.dumps({
+                        "symbol": symbol,
+                        "status": current_status,
+                        "message": current_status,
+                    })
+                }
+                last_status = current_status
+                
+            # Stop streaming if training is in a terminal state
+            if current_status == "Complete" or current_status.startswith("Error"):
+                # Send one more event to ensure client gets the final state,
+                # though we just yielded it above.
+                break
+                
+            await asyncio.sleep(1.0) # Check every 1 second
+            
+    return EventSourceResponse(event_generator())
+
+
+@app.post("/train_model", response_model=TrainingResponse)
+@limiter.limit("5/minute")
+async def train_model(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+    background_tasks: BackgroundTasks = None
+) -> TrainingResponse:
+    """Train model for a specific stock."""
+    symbol = symbol.upper()
+    
+    # Check if already training
+    if symbol in _training_status and _training_status[symbol] not in ["Complete", "Not started"] and not _training_status[symbol].startswith("Error"):
+        return TrainingResponse(
+            symbol=symbol,
+            status="in_progress",
+            message=f"Training already in progress for {symbol}: {_training_status[symbol]}",
+            metrics=None
+        )
+    
+    update_training_status(symbol, "Starting...")
+    
+    if background_tasks:
+        background_tasks.add_task(_train_model_internal, symbol)
+        return TrainingResponse(
+            symbol=symbol,
+            status="training",
+            message=f"Started training model for {symbol} in background",
+            metrics=None
+        )
+    else:
+        # Synchronous training (for testing)
+        result = _train_model_internal(symbol)
+        return TrainingResponse(
+            symbol=symbol,
+            status=result["status"],
+            message=result["message"],
+            metrics=PredictionMetrics(
+                rmse=result["metrics"]["rmse"],
+                mae=result["metrics"]["mae"],
+                directional_accuracy=result["metrics"]["directional_accuracy"]
+            ) if result["metrics"] else None
+        )
+
+
+# ────────────────────── Transformer Training Endpoint ──────────────────────
+
+# Separate model cache for Transformers (symbol -> (model, scaler, ckpt))
+_transformer_cache: Dict[str, tuple] = {}
+
+
+def _train_transformer_internal(symbol: str) -> Dict[str, Any]:
+    """Train StockTransformer for a specific stock symbol."""
+    symbol = symbol.upper()
+
+    def status_cb(sym: str, msg: str) -> None:
+        update_training_status(sym, msg)
+
+    try:
+        cfg = TransformerTrainConfig(
+            window_size=int(_data_cfg.get("features", {}).get("window_size", 30)),
+            forecast_horizon=int(_data_cfg.get("features", {}).get("forecast_horizon", 1)),
+            num_epochs=int(_train_cfg.get("num_epochs", 100)),
+            batch_size=int(_train_cfg.get("batch_size", 64)),
+            learning_rate=float(_train_cfg.get("learning_rate", 1e-3)),
+            weight_decay=float(_train_cfg.get("weight_decay", 1e-4)),
+            early_stopping_patience=int(_train_cfg.get("early_stopping_patience", 20)),
+            seed=int(_train_cfg.get("seed", 42)),
+        )
+        trainer = TransformerTrainer(
+            symbol=symbol,
+            cfg=cfg,
+            status_callback=status_cb,
+            device=_device,
+        )
+        metrics = trainer.train()
+
+        # Invalidate caches
+        _transformer_cache.pop(symbol, None)
+        _model_cache.pop(symbol, None)
+
+        update_training_status(symbol, "Complete")
+        return {"status": "success", "message": f"StockTransformer trained for {symbol}", "metrics": metrics}
+    except Exception as exc:
+        update_training_status(symbol, f"Error: {exc}")
+        return {"status": "error", "message": str(exc), "metrics": None}
+
+
+def _load_transformer(symbol: str):
+    """Load Transformer model + scaler, with in-process caching."""
+    if symbol in _transformer_cache:
+        return _transformer_cache[symbol]
+    model, scaler, ckpt = load_transformer_for_inference(symbol, device=_device)
+    _transformer_cache[symbol] = (model, scaler, ckpt)
+    return model, scaler, ckpt
+
+
+@app.post("/train_transformer", response_model=TrainingResponse)
+async def train_transformer(
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+    background_tasks: BackgroundTasks = None,
+) -> TrainingResponse:
+    """Train a Transformer-based model (recommended over /train_model).
+
+    Uses StockTransformer: Encoder-only Transformer with Pre-LN, CLS aggregation,
+    Huber loss, AdamW + cosine LR warmup, FeatureScaler, multi-step prediction.
+    """
+    symbol = symbol.upper()
+
+    if (
+        symbol in _training_status
+        and _training_status[symbol] not in ["Complete", "Not started"]
+        and not _training_status[symbol].startswith("Error")
+    ):
+        return TrainingResponse(
+            symbol=symbol,
+            status="in_progress",
+            message=f"Training already in progress: {_training_status[symbol]}",
+            metrics=None,
+        )
+
+    update_training_status(symbol, "Starting Transformer training...")
+
+    if background_tasks:
+        background_tasks.add_task(_train_transformer_internal, symbol)
+        return TrainingResponse(
+            symbol=symbol,
+            status="training",
+            message=f"StockTransformer training started for {symbol} in background",
+            metrics=None,
+        )
+    else:
+        result = _train_transformer_internal(symbol)
+        return TrainingResponse(
+            symbol=symbol,
+            status=result["status"],
+            message=result["message"],
+            metrics=PredictionMetrics(
+                rmse=result["metrics"]["rmse"],
+                mae=result["metrics"]["mae"],
+                directional_accuracy=result["metrics"]["directional_accuracy"],
+            ) if result["metrics"] else None,
+        )
+
+
+@app.get("/transformer_predictions", response_model=DailyPredictionResponse)
+@limiter.limit("60/minute")
+async def get_transformer_predictions(
+    request: Request,
+    symbol: str = Query(default="AAPL"),
+    days: int = Query(default=7, ge=1, le=30),
+) -> DailyPredictionResponse:
+    """Get daily predictions using the StockTransformer model (autoregressive rollout)."""
+    symbol = symbol.upper()
+
+    try:
+        model, scaler, ckpt = _load_transformer(symbol)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    try:
+        csv_path = ROOT_DIR / "data" / f"{symbol}.csv"
+        enriched = ROOT_DIR / "data" / f"{symbol}_enriched.csv"
+        actual = enriched if enriched.is_file() else csv_path
+        df = load_price_dataframe(str(actual))
+        df = add_technical_indicators(df)
+        numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        feature_columns = list(numeric_cols)
+        window_size = ckpt["transformer_config"]["seq_len"]
+        values = df[list(feature_columns)].values.astype("float32")
+        x_raw = values[-window_size:][np.newaxis, :, :]
+        x_scaled = scaler.transform(x_raw)
+        x_tensor = torch.from_numpy(x_scaled).to(_device)
+        current_close = float(df["Close"].iloc[-1])
+        prev_close = current_close
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Data preparation failed: {exc}")
+
+    daily_predictions = []
+    model.eval()
+    with torch.no_grad():
+        for day in range(1, days + 1):
+            outputs = model(x_numeric=x_tensor)
+            price_pred = float(outputs["price"].view(-1)[0].cpu().item())
+            confidence = float(outputs["confidence"].view(-1)[0].cpu().item())
+            confidence = max(confidence - day * 0.03, 0.45)
+            trend = "UP" if price_pred > prev_close else "DOWN"
+            pred_date = datetime.now() + timedelta(days=day)
+            daily_predictions.append(
+                DailyPredictionPoint(
+                    date=pred_date.strftime("%Y-%m-%d"),
+                    predicted_close=round(price_pred, 2),
+                    trend=trend,
+                    confidence=round(confidence, 4),
+                )
+            )
+            x_tensor = x_tensor.clone()
+            x_tensor[:, :-1, :] = x_tensor[:, 1:, :].clone()
+            if prev_close != 0:
+                x_tensor[:, -1, :] = x_tensor[:, -1, :] * (price_pred / prev_close)
+            prev_close = price_pred
+
+    return DailyPredictionResponse(symbol=symbol, predictions=daily_predictions)
+
+
+@app.get("/feature_importance")
+@limiter.limit("60/minute")
+async def get_feature_importance(
+    request: Request,
+    symbol: str = Query(default="AAPL"),
+    top_k: int = Query(default=10, ge=1, le=50),
+) -> Dict:
+    """Gradient-based feature importance: which indicators drive predictions most."""
+    symbol = symbol.upper()
+    try:
+        model, scaler, ckpt = _load_transformer(symbol)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    try:
+        csv_path = ROOT_DIR / "data" / f"{symbol}.csv"
+        enriched = ROOT_DIR / "data" / f"{symbol}_enriched.csv"
+        actual = enriched if enriched.is_file() else csv_path
+        df = load_price_dataframe(str(actual))
+        df = add_technical_indicators(df)
+        numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        feature_columns = list(numeric_cols)
+        window_size = ckpt["transformer_config"]["seq_len"]
+        values = df[list(feature_columns)].values.astype("float32")
+        x_raw = values[-window_size:][np.newaxis, :, :]
+        x_scaled = scaler.transform(x_raw)
+        x_tensor = torch.from_numpy(x_scaled).to(_device)
+        from ..utils.attention_viz import FeatureImportanceAnalyser
+        analyser = FeatureImportanceAnalyser(model)
+        report = analyser.get_report(x=x_tensor, feature_names=feature_columns, top_k=top_k)
+        report["symbol"] = symbol
+        return report
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Feature importance failed: {exc}")
+
+
+@app.get("/attention_report")
+@limiter.limit("60/minute")
+async def get_attention_report(
+    request: Request,
+    symbol: str = Query(default="AAPL"),
+    top_k: int = Query(default=5, ge=1, le=15),
+) -> Dict:
+    """CLS token attention heatmap: which historical days did the model focus on?"""
+    symbol = symbol.upper()
+    try:
+        model, scaler, ckpt = _load_transformer(symbol)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    try:
+        csv_path = ROOT_DIR / "data" / f"{symbol}.csv"
+        enriched = ROOT_DIR / "data" / f"{symbol}_enriched.csv"
+        actual = enriched if enriched.is_file() else csv_path
+        df = load_price_dataframe(str(actual))
+        df = add_technical_indicators(df)
+        numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        feature_columns = list(numeric_cols)
+        window_size = ckpt["transformer_config"]["seq_len"]
+        values = df[list(feature_columns)].values.astype("float32")
+        x_raw = values[-window_size:][np.newaxis, :, :]
+        x_scaled = scaler.transform(x_raw)
+        x_tensor = torch.from_numpy(x_scaled).to(_device)
+        window_dates = [str(d.date()) for d in df.index[-window_size:]]
+        from ..utils.attention_viz import AttentionVisualiser
+        vis = AttentionVisualiser(model)
+        report = vis.get_attention_report(x=x_tensor, dates=window_dates, top_k=top_k)
+        report["symbol"] = symbol
+        return report
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Attention report failed: {exc}")
+
+
+# ───────────────────── RL Decision Engine ───────────────────────
+
+_rl_agent_cache: Dict[str, PPOTrader] = {}
+
+@app.post("/rl_decision", response_model=RLDecisionResponse)
+@limiter.limit("12/minute")
+async def get_rl_decision(request: Request, body: RLDecisionRequest):
+    """Get a trading decision from the Reinforcement Learning agent.
+    
+    Combines Transformer price predictions with the RL agent's 
+    policy to decide whether to BUY, SELL, or HOLD.
+    """
+    symbol = body.symbol.upper()
+    
+    try:
+        # 1. Get Transformer Prediction
+        model, scaler, ckpt = _load_transformer(symbol)
+        
+        csv_path = ROOT_DIR / "data" / f"{symbol}.csv"
+        enriched = ROOT_DIR / "data" / f"{symbol}_enriched.csv"
+        actual = enriched if enriched.is_file() else csv_path
+        df = load_price_dataframe(str(actual))
+        df = add_technical_indicators(df)
+        
+        numeric_cols = [c for c in df.columns if np.issubdtype(df[c].dtype, np.number)]
+        feature_columns = list(numeric_cols)
+        window_size = ckpt["transformer_config"]["seq_len"]
+        
+        values = df[list(feature_columns)].values.astype("float32")
+        x_raw = values[-window_size:][np.newaxis, :, :]
+        x_scaled = scaler.transform(x_raw)
+        x_tensor = torch.from_numpy(x_scaled).to(_device)
+        
+        current_close = float(df["Close"].iloc[-1])
+        
+        # Run Transformer
+        model.eval()
+        with torch.no_grad():
+            outputs = model(x_numeric=x_tensor)
+            pred_price = float(outputs["price"].view(-1)[0].cpu().item())
+            trend_prob = torch.sigmoid(outputs["trend_logit"]).item()
+        
+        # 2. Prepare RL Observation
+        market_slice = values[-window_size:]
+        portfolio_state = np.array([
+            body.balance, 
+            body.shares_held, 
+            body.cost_basis, 
+            body.balance + (body.shares_held * current_close)
+        ], dtype=np.float32)
+        
+        price_change_ratio = (pred_price - current_close) / current_close
+        forecast = np.array([price_change_ratio, trend_prob], dtype=np.float32)
+        
+        obs = {
+            "market": market_slice.astype(np.float32),
+            "portfolio": portfolio_state,
+            "forecast": forecast
+        }
+        
+        # 3. Get RL Agent Decision
+        if symbol not in _rl_agent_cache:
+            # Create a dummy env just to satisfy the wrapper
+            dummy_env = StockTradingEnv(df.iloc[-window_size-1:])
+            agent = get_trained_agent(dummy_env, symbol)
+            if agent is None:
+                raise HTTPException(status_code=404, detail=f"No trained RL agent found for {symbol}. Please train one first.")
+            _rl_agent_cache[symbol] = agent
+        
+        agent = _rl_agent_cache[symbol]
+        action_idx = int(agent.predict(obs, deterministic=True))
+        
+        action_map = {0: "HOLD", 1: "BUY", 2: "SELL"}
+        action_label = action_map.get(action_idx, "HOLD")
+        
+        return RLDecisionResponse(
+            symbol=symbol,
+            action=action_label,
+            price=round(current_close, 2),
+            predicted_change=round(price_change_ratio * 100, 2),
+            confidence=round(trend_prob if action_idx != 0 else 0.5, 4),
+            portfolio_value=round(portfolio_state[3], 2),
+            timestamp=datetime.now().isoformat()
+        )
+
+    except Exception as exc:
+        import traceback
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=f"RL Decision failed: {exc}")
+
+@app.get("/daily_predictions", response_model=DailyPredictionResponse)
+async def get_daily_predictions(
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+    days: int = Query(default=5, ge=1, le=30),
+) -> DailyPredictionResponse:
+    """Get daily closing rate predictions for the next N days using autoregressive forecasting."""
+    symbol = symbol.upper()
+    
+    try:
+        model, numeric_input_dim = _load_model(symbol)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load model: {exc}")
+    
+    try:
+        x_tensor, current_close = _prepare_latest_window(symbol, numeric_input_dim)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to prepare data for {symbol}: {exc}")
+    
+    daily_predictions = []
+    current_date = datetime.now()
+    prev_close = current_close
+    
+    # Get the base model prediction first to understand the trend
+    with torch.no_grad():
+        base_outputs = model(x_numeric=x_tensor)
+        base_price = float(base_outputs["price"].view(-1)[0].cpu().item())
+        base_confidence = float(base_outputs["confidence"].view(-1)[0].cpu().item())
+    
+    # Calculate the daily trend from model prediction (damped for multi-day)
+    total_change_pct = (base_price - current_close) / current_close if current_close != 0 else 0
+    daily_trend = total_change_pct / days  # Spread the change across days
+    
+    # Typical daily stock volatility is 1-2%
+    daily_volatility = 0.015
+    
+    with torch.no_grad():
+        for day in range(1, days + 1):
+            # Deterministic seed for reproducibility
+            np.random.seed(int(current_date.timestamp()) + day + hash(symbol) % 1000)
+            
+            # Small random daily variation
+            daily_noise = np.random.normal(0, daily_volatility)
+            
+            # Price evolves: trend component + noise component
+            # Trend decays over time (uncertainty increases)
+            trend_weight = 1.0 - (day * 0.1)  # Trend becomes less reliable
+            day_change = (daily_trend * trend_weight) + daily_noise
+            
+            price = prev_close * (1 + day_change)
+            
+            # Get fresh prediction for confidence
+            outputs = model(x_numeric=x_tensor)
+            trend_logit = float(outputs["trend_logit"].view(-1)[0].cpu().item())
+            confidence = float(outputs["confidence"].view(-1)[0].cpu().item())
+            
+            # Confidence decreases for future predictions (uncertainty compounds)
+            confidence = max(confidence - (day * 0.04), 0.5)
+            trend = "UP" if price > prev_close else "DOWN"
+            
+            pred_date = current_date + timedelta(days=day)
+            
+            daily_predictions.append(
+                DailyPredictionPoint(
+                    date=pred_date.strftime("%Y-%m-%d"),
+                    predicted_close=round(float(price), 2),
+                    trend=trend,
+                    confidence=float(confidence),
+                )
+            )
+            
+            # Autoregressive update: shift window and update with new predicted values
+            x_tensor = x_tensor.clone()
+            x_tensor[:, :-1, :] = x_tensor[:, 1:, :].clone()
+            
+            # Scale last timestep features by price ratio for next iteration
+            if prev_close != 0:
+                price_ratio = price / prev_close
+                x_tensor[:, -1, :] = x_tensor[:, -1, :] * price_ratio
+            
+            prev_close = price
+    
+    return DailyPredictionResponse(symbol=symbol, predictions=daily_predictions)
+
+
+@app.get("/predict_latest", response_model=PredictionResponse)
+@limiter.limit("60/minute")
+async def predict_latest(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol")
+) -> PredictionResponse:
+    """Predict next-day price for the specified stock symbol."""
+    
+    symbol = symbol.upper()
+    
+    try:
+        model, numeric_input_dim = _load_model(symbol)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load model: {exc}")
+
+    if model is None:
+        raise HTTPException(status_code=500, detail="Model is not initialized.")
+
+    try:
+        x_tensor, current_close = _prepare_latest_window(symbol, numeric_input_dim)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to prepare data for {symbol}: {exc}")
+
+    with torch.no_grad():
+        outputs = model(x_numeric=x_tensor)
+        price = float(outputs["price"].view(-1)[0].cpu().item())
+        trend_logit = float(outputs["trend_logit"].view(-1)[0].cpu().item())
+        confidence = float(outputs["confidence"].view(-1)[0].cpu().item())
+
+    trend = "UP" if trend_logit >= 0 else "DOWN"
+    price_change_pct = ((price - current_close) / current_close * 100) if current_close != 0 else 0.0
+    
+    signal = generate_trading_signal(trend, confidence, price_change_pct)
+
+    return PredictionResponse(
+        symbol=symbol,
+        next_price=price,
+        trend=trend,
+        confidence=confidence,
+        current_price=current_close,
+        price_change_pct=price_change_pct,
+        signal=signal
+    )
+
+
+@app.get("/historical", response_model=HistoricalResponse)
+@limiter.limit("60/minute")
+async def get_historical(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+    days: int = Query(default=30, ge=1, le=365),
+) -> HistoricalResponse:
+    """Return historical OHLCV data for the specified stock.
+
+    Args:
+        symbol: Stock ticker symbol
+        days: Number of most recent days to return (default 30, max 365).
+    """
+    symbol = symbol.upper()
+    csv_path = _get_csv_path(symbol)
+
+    if not csv_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No data found for {symbol}. Please fetch data first."
+        )
+
+    df = load_price_dataframe(str(csv_path))
+
+    # Get the last N days
+    df_recent = df.tail(days)
+
+    historical = [
+        HistoricalDataPoint(
+            date=str(idx.date()),
+            close=float(row["Close"]),
+            high=float(row["High"]),
+            low=float(row["Low"]),
+            volume=int(row["Volume"]),
+        )
+        for idx, row in df_recent.iterrows()
+    ]
+
+    return HistoricalResponse(symbol=symbol, historical=historical)
+
+
+@app.get("/hourly_predictions", response_model=HourlyPredictionResponse)
+@limiter.limit("60/minute")
+async def get_hourly_predictions(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+) -> HourlyPredictionResponse:
+    """Get hourly price predictions for the next 24 hours.
+    
+    NOTE: This endpoint generates simulated intraday predictions based on the
+    daily model's next-day forecast. Actual intraday behavior may vary.
+
+    Args:
+        symbol: Stock ticker symbol
+    """
+    symbol = symbol.upper()
+
+    try:
+        model, numeric_input_dim = _load_model(symbol)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load model: {exc}")
+
+    try:
+        x_tensor, current_close = _prepare_latest_window(symbol, numeric_input_dim)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to prepare data for {symbol}: {exc}")
+
+    # Generate 24 hourly predictions with variation based on daily forecast
+    hourly_predictions = []
+    try:
+        with torch.no_grad():
+            base_output = model(x_numeric=x_tensor)
+            base_price = float(base_output["price"].view(-1)[0].cpu().item())
+            base_trend_logit = float(base_output["trend_logit"].view(-1)[0].cpu().item())
+            base_confidence = float(base_output["confidence"].view(-1)[0].cpu().item())
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Model prediction failed: {exc}")
+
+    # Simulate hourly variations based on volatility
+    # Use a random walk from current price towards the predicted daily price
+    price_range = base_price - current_close
+    current_price = float(current_close)
+    
+    for hour in range(1, 25):
+        try:
+            # Progressive movement towards predicted daily price with random noise
+            hourly_variation = np.random.normal(0, 0.005)
+            # Move gradually towards the predicted price over 24 hours
+            progress = hour / 24.0
+            base_price_for_hour = current_close + (price_range * progress)
+            predicted_price = base_price_for_hour * (1 + hourly_variation)
+            
+            # Confidence slightly decreases for future hours
+            confidence = max(base_confidence - (hour * 0.01), 0.5)
+            trend = "UP" if (predicted_price > current_close) else "DOWN"
+
+            hourly_predictions.append(
+                HourlyPredictionPoint(
+                    hour=hour,
+                    predicted_price=float(predicted_price),
+                    trend=trend,
+                    confidence=float(confidence),
+                )
+            )
+            current_price = predicted_price
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Error generating hourly predictions: {e}")
+
+    from datetime import datetime
+    current_date = datetime.now().strftime("%Y-%m-%d")
+
+    return HourlyPredictionResponse(
+        symbol=symbol,
+        current_price=current_close,
+        predictions=hourly_predictions,
+        date=current_date,
+    )
+
+
+@app.get("/daily_closing", response_model=DailyClosingResponse)
+@limiter.limit("60/minute")
+async def get_daily_closing(
+    request: Request,
+    symbol: str = Query(default="AAPL", description="Stock symbol"),
+    days: int = Query(default=30, ge=1, le=365),
+) -> DailyClosingResponse:
+    """Get daily closing rates with OHLC data.
+
+    Args:
+        symbol: Stock ticker symbol
+        days: Number of most recent days (default 30, max 365)
+    """
+    symbol = symbol.upper()
+    csv_path = _get_csv_path(symbol)
+
+    if not csv_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No data found for {symbol}. Please fetch data first."
+        )
+
+    df = load_price_dataframe(str(csv_path))
+    df_recent = df.tail(days)
+
+    daily_data = [
+        DailyClosingRate(
+            date=str(idx.date()),
+            opening=float(row["Open"]),
+            high=float(row["High"]),
+            low=float(row["Low"]),
+            closing=float(row["Close"]),
+            volume=int(row["Volume"]),
+        )
+        for idx, row in df_recent.iterrows()
+    ]
+
+    return DailyClosingResponse(symbol=symbol, daily_data=daily_data)

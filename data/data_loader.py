@@ -73,6 +73,16 @@ def load_price_dataframe(csv_path: str) -> pd.DataFrame:
     # Standardize column names (strip + Title Case)
     df.columns = [c.strip().title() for c in df.columns]
 
+    # Remove rows where all numeric columns contain non-numeric values (e.g., symbol headers)
+    # This handles CSV files with extra header rows like 'AAPL, AAPL, AAPL, ...'
+    numeric_cols = ["Open", "High", "Low", "Close", "Volume"]
+    existing_numeric = [col for col in numeric_cols if col in df.columns]
+    if existing_numeric:
+        for col in existing_numeric:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        # Drop rows where all numeric columns are NaN (indicates a non-data row)
+        df = df.dropna(subset=existing_numeric, how="all")
+
     # Identify the date column
     date_col = None
     for cand in ("Date", "Datetime", "Dateonly"):
