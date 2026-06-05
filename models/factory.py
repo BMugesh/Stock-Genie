@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional
 import torch
 
 from .hybrid_model import FusionConfig, HybridStockModel
-from .advanced_hybrid import AdvancedHybridConfig, AdvancedHybridModel
+from .hybrid_model import AdvancedHybridConfig, AdvancedHybridModel
 from .sentiment_transformer import SentimentConfig
 
 

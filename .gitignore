@@ -34,3 +34,7 @@ demo_dimension_fix.py
 .vscode/
 .qodo/
 .idea/
+
+# Data files
+data/*.csv
+!data/stock_sentiment_combined.csv
